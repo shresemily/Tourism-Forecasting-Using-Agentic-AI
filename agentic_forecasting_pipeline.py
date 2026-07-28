@@ -284,11 +284,16 @@ def dm_test(e1, e2, h=12):
     p = 2 * (1 - sp_norm.cdf(abs(t_corr)))
     return round(t_corr, 4), round(p, 4)
 
+
 def run_evaluation(dataset_name, arrivals, gt_series,
                    window_size=36, horizon=12,
                    first_origin='2016-01-01'):
+    """
+    FIXED VERSION: LSTM and XGBoost train on the full expanding window.
+    Feature extraction and agentic decisions still use last 36-month window.
+    """
     print(f"\n{'='*65}")
-    print(f"DATASET: {dataset_name}")
+    print(f"DATASET: {dataset_name}  [FIXED - Full Expanding Window Training]")
     print(f"{'='*65}")
 
     log_arr = np.log1p(arrivals.values.astype(float))
@@ -299,61 +304,87 @@ def run_evaluation(dataset_name, arrivals, gt_series,
     origins  = [t for t in origins if t + horizon <= len(arrivals)]
 
     print(f"Origins: {len(origins)}  "
-          f"({arrivals.index[origins[0]].strftime('%Y-%m')} -> "
+          f"({arrivals.index[origins[0]].strftime('%Y-%m')} to "
           f"{arrivals.index[origins[-1]].strftime('%Y-%m')})")
 
     Y_true, Y_ag, Y_ar, Y_sl, Y_ss = [], [], [], [], []
     dec_log = []
 
     for t in origins:
-        t_label = arrivals.index[t].strftime('%Y-%m')
-        actual  = arrivals.values[t : t + horizon].astype(float)
-        log_train = log_arr[:t]
+        t_label  = arrivals.index[t].strftime('%Y-%m')
+        actual   = arrivals.values[t : t + horizon].astype(float)
+        log_train = log_arr[:t]  # full expanding window
 
         if len(log_train) < window_size + horizon:
             continue
 
+        # ── PERCEIVE: features from last 36 months only ──────────
         feats = compute_features(log_arr, t, window_size)
+
+        # ── REASON: agentic decisions ────────────────────────────
         decomp = select_decomp(feats)
         gt_series_local = (pd.Series(gt_vals, index=arrivals.index)
                            if gt_vals is not None else None)
-        use_gt, gt_lag = decide_gt(feats['CV'], gt_series_local,
-                                    pd.Series(log_arr, index=arrivals.index),
-                                    t, window_size)
-        dec_log.append({'origin': t_label, 'decomp': decomp,
-                         'use_gt': use_gt, 'gt_lag': gt_lag, **feats})
+        use_gt, gt_lag = decide_gt(
+            feats['CV'], gt_series_local,
+            pd.Series(log_arr, index=arrivals.index),
+            t, window_size
+        )
 
-        W = log_train[-window_size:]
-        mu_w, sg_w = np.mean(W), np.std(W) + 1e-8
-        z_W = (W - mu_w) / sg_w
+        dec_log.append({
+            'origin': t_label, 'decomp': decomp,
+            'use_gt': use_gt, 'gt_lag': gt_lag, **feats
+        })
 
-        mu_full, sg_full = np.mean(log_train), np.std(log_train) + 1e-8
-        z_full = (log_train - mu_full) / sg_full
+        # ── ACT PART 1: normalise FULL training window ───────────
+        # This is the fix - use ALL data for normalisation and training
+        mu_full = np.mean(log_train)
+        sg_full = np.std(log_train) + 1e-8
+        z_full  = (log_train - mu_full) / sg_full
 
-        gt_train_arr = None
-        if use_gt and gt_vals is not None:
-            gt_train_arr = gt_vals[:t]
+        # ── ACT PART 2: also normalise last 36-month window ──────
+        # Used only for agentic decision context (already done above in features)
+        # but we keep mu_w, sg_w for forecast reconstruction
+        W       = log_train[-window_size:]
+        mu_w    = np.mean(W)
+        sg_w    = np.std(W) + 1e-8
 
+        # ── ACT PART 3: decompose the FULL z_full series ─────────
+        # Same method the agent selected, but applied to full history
         try:
-            T, S, R = decompose(decomp, z_W)
+            T_full, S_full, R_full = decompose(decomp, z_full)
         except Exception as e:
             print(f"  [{t_label}] Decompose failed ({e}), using STL")
-            T, S, R = run_stl(z_W)
+            T_full, S_full, R_full = run_stl(z_full)
 
+        # ── ACT PART 4: GT array aligned to full train ───────────
+        gt_train_arr = None
+        if use_gt and gt_vals is not None and gt_lag is not None:
+            gt_train_arr = gt_vals[:t]
+
+        # ── ACT PART 5: train LSTM on FULL components ────────────
+        # This is the core fix - full series, not just 36 months
         try:
-            fc_T_z = train_lstm(T, horizon=horizon)
-            fc_S_z = train_lstm(S, horizon=horizon)
-            fc_R_z = train_xgb(R, horizon=horizon,
-                                gt_array=gt_train_arr[-window_size:] if gt_train_arr is not None else None,
-                                gt_lag=gt_lag)
+            fc_T_z = train_lstm(T_full, horizon=horizon)
+            fc_S_z = train_lstm(S_full, horizon=horizon)
+            fc_R_z = train_xgb(
+                R_full,
+                horizon=horizon,
+                gt_array=gt_train_arr,
+                gt_lag=gt_lag
+            )
         except Exception as e:
             print(f"  [{t_label}] Forecast failed ({e})")
             fc_T_z = fc_S_z = fc_R_z = np.zeros(horizon)
 
-        fc_z   = fc_T_z + fc_S_z + fc_R_z
-        fc_log = fc_z * sg_w + mu_w
+        # ── RECONSTRUCT ──────────────────────────────────────────
+        # Note: components were extracted from z_full (mu_full, sg_full normalisation)
+        # So inverse uses mu_full, sg_full
+        fc_z_combined = fc_T_z + fc_S_z + fc_R_z
+        fc_log = fc_z_combined * sg_full + mu_full
         fc_ag  = np.clip(np.expm1(fc_log), 0, None)
 
+        # ── BASELINES (unchanged) ─────────────────────────────────
         fc_ar = baseline_arima(log_train, horizon)
         fc_sl = baseline_static_lstm(log_train, horizon)
         fc_ss = baseline_static_stl(log_train, horizon)
@@ -365,31 +396,35 @@ def run_evaluation(dataset_name, arrivals, gt_series,
         Y_ss.append(fc_ss)
 
         if origins.index(t) % 6 == 0:
+            err = 100*abs(actual[0]-fc_ag[0])/(actual[0]+1)
             print(f"  [OK] {t_label} | {decomp} | GT={'YES' if use_gt else 'NO'} "
-                  f"| Agentic MAPE={100*abs(actual[0]-fc_ag[0])/actual[0]:.1f}%")
+                  f"| Train months: {len(log_train)} | Step-1 error: {err:.1f}%")
 
+    # ── FLATTEN ───────────────────────────────────────────────────
     y_t  = np.concatenate(Y_true)
     y_ag = np.concatenate(Y_ag)
     y_ar = np.concatenate(Y_ar)
     y_sl = np.concatenate(Y_sl)
     y_ss = np.concatenate(Y_ss)
 
+    # ── METRICS ───────────────────────────────────────────────────
     def metrics(yt, yp, label):
-        mask  = np.isfinite(yt) & np.isfinite(yp) & (yt > 0)
+        mask = np.isfinite(yt) & np.isfinite(yp) & (yt > 0)
         yt, yp = yt[mask], yp[mask]
         mae  = np.mean(np.abs(yt - yp))
         rmse = np.sqrt(np.mean((yt - yp)**2))
         nz   = yt > (0.05 * np.percentile(yt, 90))
-        mape = np.mean(np.abs((yt[nz] - yp[nz]) / yt[nz])) * 100 if nz.sum() > 0 else np.nan
+        mape = np.mean(np.abs((yt[nz]-yp[nz])/yt[nz]))*100 if nz.sum()>0 else np.nan
         return {'Model': label, 'MAE': mae, 'RMSE': rmse, 'MAPE%': mape, 'n': len(yt)}
 
     rows = [
-        metrics(y_t, y_ag, 'Agentic STL/EEMD/SSA + LSTM + XGB  [PROPOSED]'),
+        metrics(y_t, y_ag, 'Agentic STL/EEMD/SSA + LSTM + XGB  [PROPOSED - FIXED]'),
         metrics(y_t, y_ar, 'ARIMA (auto, expanding window)'),
         metrics(y_t, y_sl, 'Static LSTM (no decomp, no GT)'),
         metrics(y_t, y_ss, 'Static STL + LSTM + XGB (no agentic)'),
     ]
 
+    # ── DM TESTS ──────────────────────────────────────────────────
     e_ag = y_t - y_ag
     dms  = {
         'vs ARIMA':       dm_test(e_ag, y_t - y_ar),
@@ -398,14 +433,13 @@ def run_evaluation(dataset_name, arrivals, gt_series,
     }
 
     dec_df = pd.DataFrame(dec_log)
-
     return {
-        'dataset': dataset_name,
-        'metrics': rows,
-        'dm_tests': dms,
+        'dataset':      dataset_name,
+        'metrics':      rows,
+        'dm_tests':     dms,
         'decision_log': dec_df,
-        'raw': {'y_t': y_t, 'y_ag': y_ag, 'y_ar': y_ar,
-                'y_sl': y_sl, 'y_ss': y_ss}
+        'raw': {'y_t': y_t, 'y_ag': y_ag,
+                'y_ar': y_ar, 'y_sl': y_sl, 'y_ss': y_ss}
     }
 
 
@@ -438,38 +472,46 @@ def print_results(result):
 
 
 HK_FILE     = 'HK-MO2018/HK-2018.csv'
-MACAU_FILE  = 'Macau2018/Macau2018.csv'
 
-hk_arr,    hk_gt    = load_dataset(HK_FILE,    'arrival',      'HK-MO2018')
-macau_arr, macau_gt = load_dataset(MACAU_FILE, 'arrival global ', 'Macau2018')
+# =====================================================================
 
-res_hk    = run_evaluation('HK-MO2018  (Hong Kong Total Arrivals)',
-                            hk_arr, hk_gt,
-                            window_size=36, horizon=12,
-                            first_origin='2016-01-01')
+# =====================================================================
+if __name__ == '__main__':
+    HK_FILE     = 'HK-MO2018/HK-2018.csv'
+    MACAU_FILE  = 'Macau2018/Macau2018.csv'
 
-res_macau = run_evaluation('Macau2018  (Total Global Arrivals)',
-                            macau_arr, macau_gt,
-                            window_size=36, horizon=12,
-                            first_origin='2016-01-01')
+    # Load
+    hk_arr,    hk_gt    = load_dataset(HK_FILE,    'arrival',       'HK-MO2018')
+    macau_arr, macau_gt = load_dataset(MACAU_FILE,  'arrival global ',  'Macau2018')
 
-print_results(res_hk)
-print_results(res_macau)
+    # Run FIXED evaluation
+    res_hk    = run_evaluation('HK-MO2018 [FIXED]',
+                                hk_arr, hk_gt,
+                                window_size=36, horizon=12,
+                                first_origin='2016-01-01')
 
-res_hk['decision_log'].to_csv('decisions_HK.csv', index=False)
-res_macau['decision_log'].to_csv('decisions_Macau.csv', index=False)
-print("\n[OK] Decision logs saved.")
+    res_macau = run_evaluation('Macau2018 [FIXED]',
+                                macau_arr, macau_gt,
+                                window_size=36, horizon=12,
+                                first_origin='2016-01-01')
 
-with pd.ExcelWriter('Unisha_Results.xlsx') as writer:
-    for res in [res_hk, res_macau]:
-        df_m = pd.DataFrame(res['metrics'])
-        df_m.to_excel(writer,
-                      sheet_name=res['dataset'][:30].replace(':', '-'),
-                      index=False)
-        row_start = len(df_m) + 3
-        dm_rows = [{'Comparison': k, 'DM Statistic': v[0], 'p-value': v[1]}
-                   for k, v in res['dm_tests'].items()]
-        pd.DataFrame(dm_rows).to_excel(writer,
-                                        sheet_name=res['dataset'][:30].replace(':', '-'),
-                                        startrow=row_start, index=False)
-print("[OK] Results saved to Unisha_Results.xlsx")
+    # Print results
+    print_results(res_hk)
+    print_results(res_macau)
+
+    # Save
+    res_hk['decision_log'].to_csv('decisions_HK_fixed.csv', index=False)
+    res_macau['decision_log'].to_csv('decisions_Macau_fixed.csv', index=False)
+
+    import pandas as pd
+    with pd.ExcelWriter('Unisha_Results_FIXED.xlsx') as writer:
+        for res in [res_hk, res_macau]:
+            df_m = pd.DataFrame(res['metrics'])
+            df_m.to_excel(writer, sheet_name=res['dataset'][:30].replace(':', '-'), index=False)
+            dm_rows = [{'Comparison': k, 'DM': v[0], 'p-value': v[1]}
+                       for k, v in res['dm_tests'].items()]
+            pd.DataFrame(dm_rows).to_excel(
+                writer, sheet_name=res['dataset'][:30].replace(':', '-'),
+                startrow=len(df_m)+3, index=False)
+
+    print("\n[OK] Saved: Unisha_Results_FIXED.xlsx")
